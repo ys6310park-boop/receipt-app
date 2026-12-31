@@ -1,0 +1,279 @@
+아래 코드를 **receipt.html**이라는 이름으로 저장해 브라우저에서 열면 돼요. 사진을 읽은 뒤 날짜·가게·금액을 확인하고 수정할 수 있어요.
+처음 사진을 읽을 때는 문자 인식 프로그램을 내려받으므로 인터넷이 필요해요. 사진과 지출내역은 사용하는 브라우저에서 처리하고 저장해요. 브라우저 데이터를 지우면 저장된 내역도 삭제될 수 있으니 CSV로 따로 보관해 주세요.
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>영수증 지출 정리</title>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      max-width: 620px; margin: 0 auto; padding: 20px;
+      font-family: system-ui, sans-serif; color: #222;
+      background: #f6f8f6;
+    }
+    h1 { font-size: 24px; }
+    h2 { font-size: 19px; margin-top: 0; }
+    section {
+      background: white; border-radius: 14px;
+      padding: 18px; margin: 16px 0;
+    }
+    label { display: block; margin: 12px 0 5px; font-weight: 600; }
+    input, select, textarea, button {
+      width: 100%; padding: 12px; font-size: 16px;
+      border: 1px solid #ccc; border-radius: 8px;
+    }
+    textarea { min-height: 100px; }
+    button {
+      background: #147a53; color: white; border: 0;
+      margin-top: 12px; cursor: pointer;
+    }
+    button:disabled { opacity: .55; cursor: wait; }
+    .secondary { background: #e9efeb; color: #234; }
+    .delete { background: #fff0f0; color: #a12626; }
+    .hint { color: #555; font-size: 14px; line-height: 1.5; }
+    .entry { padding: 12px 0; border-top: 1px solid #eee; }
+    .entry p { margin: 5px 0; overflow-wrap: anywhere; }
+    .entry button { width: auto; padding: 8px 14px; }
+    .amount { font-weight: 700; }
+    #status { min-height: 24px; }
+  </style>
+</head>
+<body>
+  <h1>🧾 영수증 지출 정리</h1>
+  <p class="hint">
+    사진을 선택하면 글자를 읽어요. 인식 결과를 확인하고 수정한 뒤 저장해 주세요.
+    사진 자체는 내역에 저장되지 않아요.
+  </p>
+
+  <section>
+    <h2>영수증 읽기</h2>
+    <label for="photo">영수증 사진</label>
+    <input id="photo" type="file" accept="image/*">
+    <button id="read" type="button">사진에서 글자 읽기</button>
+    <p id="status" class="hint" aria-live="polite"></p>
+
+    <details>
+      <summary>인식한 글자 보기</summary>
+      <textarea id="raw" readonly></textarea>
+    </details>
+  </section>
+
+  <section>
+    <h2>지출 입력</h2>
+    <label for="date">날짜</label>
+    <input id="date" type="date">
+
+    <label for="store">가게</label>
+    <input id="store" type="text" placeholder="예: 동네 식당">
+
+    <label for="amount">금액 (원)</label>
+    <input id="amount" type="number" min="0" step="1" inputmode="numeric">
+
+    <label for="category">분류</label>
+    <select id="category">
+      <option>식비</option>
+      <option>카페·간식</option>
+      <option>생활용품</option>
+      <option>교통</option>
+      <option>쇼핑</option>
+      <option>기타</option>
+    </select>
+
+    <label for="memo">메모</label>
+    <input id="memo" type="text" placeholder="선택 입력">
+
+    <button id="save" type="button">지출 저장</button>
+  </section>
+
+  <section>
+    <h2>저장한 지출</h2>
+    <p class="amount">합계: <span id="total">0원</span></p>
+    <div id="list"></div>
+    <button id="download" type="button" class="secondary">
+      CSV로 내려받기
+    </button>
+  </section>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const storageKey = "receipt-expenses-v1";
+    let entries = [];
+    let worker = null;
+
+    try {
+      entries = JSON.parse(localStorage.getItem(storageKey) || "[]");
+      if (!Array.isArray(entries)) entries = [];
+    } catch {
+      $("status").textContent = "기존 저장 내역을 불러오지 못했어요.";
+    }
+
+    function parseReceipt(text) {
+      const lines = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const dateMatch = text.match(
+        /(20\d{2})\s*[년.\/-]\s*(\d{1,2})\s*[월.\/-]\s*(\d{1,2})/
+      );
+      if (dateMatch) {
+        const [, y, m, d] = dateMatch;
+        $("date").value = `${y}-${m.padStart(2, "0")}-${d.padStart(2, "0")}`;
+      }
+
+      // 합계로 표시된 줄만 금액 후보로 사용해요.
+      const totalLine = lines.find(line =>
+        /결제금액|승인금액|받을금액|합계금액|총\s*합계|총\s*금액|합계/.test(line)
+      );
+      if (totalLine) {
+        const numbers = totalLine.match(/[\d,]+/g);
+        if (numbers && numbers.length) {
+          const value = numbers[numbers.length - 1].replace(/,/g, "");
+          if (/^\d+$/.test(value)) $("amount").value = value;
+        }
+      }
+
+      // 첫 줄은 가게 이름이 아닐 수 있어 수정할 수 있게 둬요.
+      if (lines.length) $("store").value = lines[0];
+    }
+
+    $("read").addEventListener("click", async () => {
+      const file = $("photo").files[0];
+      if (!file) {
+        $("status").textContent = "먼저 영수증 사진을 선택해 주세요.";
+        return;
+      }
+      if (!window.Tesseract) {
+        $("status").textContent = "문자 인식 프로그램을 불러오지 못했어요. 인터넷 연결을 확인해 주세요.";
+        return;
+      }
+
+      $("read").disabled = true;
+      $("status").textContent = "사진을 읽는 중이에요. 처음에는 조금 걸릴 수 있어요.";
+      $("raw").value = "";
+      $("date").value = "";
+      $("store").value = "";
+      $("amount").value = "";
+
+      try {
+        if (!worker) worker = await Tesseract.createWorker("kor+eng");
+        const result = await worker.recognize(file);
+        const text = result.data.text || "";
+        $("raw").value = text;
+        parseReceipt(text);
+        $("status").textContent = "읽기를 마쳤어요. 인식한 내용을 확인하고 수정해 주세요.";
+      } catch {
+        $("status").textContent = "사진을 읽지 못했어요. 인터넷 연결을 확인하거나 직접 입력해 주세요.";
+      } finally {
+        $("read").disabled = false;
+      }
+    });
+
+    function persist() {
+      localStorage.setItem(storageKey, JSON.stringify(entries));
+    }
+
+    function render() {
+      const list = $("list");
+      list.replaceChildren();
+      let total = 0;
+
+      if (!entries.length) list.textContent = "아직 저장한 지출이 없어요.";
+
+      entries.forEach((entry, index) => {
+        total += Number(entry.amount) || 0;
+        const box = document.createElement("div");
+        box.className = "entry";
+
+        const title = document.createElement("p");
+        title.textContent = `${entry.date} · ${entry.store} · ${entry.category}`;
+        const money = document.createElement("p");
+        money.className = "amount";
+        money.textContent = `${Number(entry.amount).toLocaleString("ko-KR")}원`;
+        const memo = document.createElement("p");
+        memo.textContent = entry.memo || "";
+
+        const remove = document.createElement("button");
+        remove.className = "delete";
+        remove.textContent = "삭제";
+        remove.addEventListener("click", () => {
+          if (!confirm("이 지출을 삭제할까요?")) return;
+          const previous = entries.slice();
+          entries.splice(index, 1);
+          try {
+            persist();
+            render();
+          } catch {
+            entries = previous;
+            alert("삭제 내용을 저장하지 못했어요.");
+          }
+        });
+
+        box.append(title, money, memo, remove);
+        list.append(box);
+      });
+
+      $("total").textContent = `${total.toLocaleString("ko-KR")}원`;
+    }
+
+    $("save").addEventListener("click", () => {
+      const date = $("date").value;
+      const store = $("store").value.trim();
+      const amount = $("amount").value;
+      if (!date || !store || amount === "" || Number(amount) < 0) {
+        alert("날짜, 가게, 0원 이상의 금액을 확인해 주세요.");
+        return;
+      }
+
+      const entry = {
+        date, store, amount: Number(amount),
+        category: $("category").value,
+        memo: $("memo").value.trim()
+      };
+
+      entries.push(entry);
+      try {
+        persist();
+      } catch {
+        entries.pop();
+        alert("브라우저에 저장하지 못했어요. 저장 공간이나 브라우저 설정을 확인해 주세요.");
+        return;
+      }
+
+      render();
+      $("store").value = "";
+      $("amount").value = "";
+      $("memo").value = "";
+      $("photo").value = "";
+      $("raw").value = "";
+      $("status").textContent = "지출을 저장했어요.";
+    });
+
+    function csvCell(value) {
+      let text = String(value ?? "");
+      // 스프레드시트에서 수식으로 실행되는 입력을 막아요.
+      if (/^[\s]*[=+\-@]/.test(text)) text = "'" + text;
+      return '"' + text.replace(/"/g, '""') + '"';
+    }
+
+    $("download").addEventListener("click", () => {
+      if (!entries.length) {
+        alert("내려받을 지출이 없어요.");
+        return;
+      }
+      const rows = [
+        ["날짜", "가게", "금액", "분류", "메모"],
+        ...entries.map(e => [e.date, e.store, e.amount, e.category, e.memo])
+      ];
+      const csv = "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n");
+      const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "지출내역.csv";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+
+    render();
+  </script>
+</body>
+</html>
